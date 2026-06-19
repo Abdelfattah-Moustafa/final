@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Together · RPM + Kalidokit avatar demo</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0b0d12; color: #e6e8ee;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #stage { position: fixed; inset: 0; }
+  #cam { position: fixed; right: 16px; bottom: 16px; width: 240px; height: 180px;
+    border-radius: 12px; transform: scaleX(-1); background: #000; object-fit: cover;
+    border: 1px solid #2a2f3a; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
+  #panel { position: fixed; left: 16px; top: 16px; padding: 12px 14px;
+    background: rgba(18,22,30,.85); border: 1px solid #2a2f3a; border-radius: 12px;
+    max-width: 360px; backdrop-filter: blur(8px); }
+  #panel h1 { font-size: 14px; margin: 0 0 6px; letter-spacing: .02em; }
+  #panel p  { font-size: 12px; margin: 4px 0; color: #aab0bd; }
+  #panel input { width: 100%; box-sizing: border-box; padding: 6px 8px; margin-top: 6px;
+    background: #0e1219; color: #e6e8ee; border: 1px solid #2a2f3a; border-radius: 8px;
+    font: inherit; font-size: 12px; }
+  #panel button { margin-top: 8px; padding: 6px 10px; background: #3a72ff; color: white;
+    border: 0; border-radius: 8px; font: inherit; font-size: 12px; cursor: pointer; }
+  #status { position: fixed; left: 16px; bottom: 16px; font-size: 11px; color: #8a92a3;
+    background: rgba(18,22,30,.7); padding: 6px 10px; border-radius: 8px;
+    border: 1px solid #2a2f3a; }
+</style>
+</head>
+<body>
+  <div id="stage"></div>
+  <video id="cam" autoplay playsinline muted></video>
+
+  <div id="panel">
+    <h1>Ready Player Me + Kalidokit</h1>
+    <p>Webcam → MediaPipe Holistic → Kalidokit rig values → RPM humanoid bones.
+       Drop in any RPM avatar URL (must end in <code>.glb</code>).</p>
+    <input id="avatarUrl" type="text"
+           value="https://models.readyplayer.me/64bfa15f0e72c63d7c3934a6.glb" />
+    <button id="loadBtn">Load avatar</button>
+  </div>
+  <div id="status">booting…</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<!-- MediaPipe Holistic + Camera utils (UMD on window) -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js"
+        crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js"
+        crossorigin="anonymous"></script>
+<!-- Kalidokit (UMD on window.Kalidokit) -->
+<script src="https://cdn.jsdelivr.net/npm/kalidokit@1.1.5/dist/kalidokit.umd.js"
+        crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const statusEl = document.getElementById('status');
+const setStatus = (msg) => { statusEl.textContent = msg; };
+
+// ---- Three.js scene ----
+const stage = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0d12);
+
+const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 1.4, 2.2);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.3, 0);
+controls.enableDamping = true;
+controls.update();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 1.0));
+const key = new THREE.DirectionalLight(0xffffff, 1.2);
+key.position.set(2, 3, 2);
+scene.add(key);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---- Avatar (Ready Player Me .glb) ----
+// RPM bone names (standard humanoid). Kalidokit's pose/hand rig uses VRM-style
+// names — we translate them with this map.
+const BONE_MAP = {
+  Hips: 'Hips',
+  Spine: 'Spine',
+  Chest: 'Spine1',
+  UpperChest: 'Spine2',
+  Neck: 'Neck',
+  Head: 'Head',
+  LeftShoulder: 'LeftShoulder',
+  LeftUpperArm: 'LeftArm',
+  LeftLowerArm: 'LeftForeArm',
+  LeftHand: 'LeftHand',
+  RightShoulder: 'RightShoulder',
+  RightUpperArm: 'RightArm',
+  RightLowerArm: 'RightForeArm',
+  RightHand: 'RightHand',
+  // Fingers — RPM uses <Side>Hand<Finger>1/2/3
+  LeftThumbProximal:      'LeftHandThumb1',
+  LeftThumbIntermediate:  'LeftHandThumb2',
+  LeftThumbDistal:        'LeftHandThumb3',
+  LeftIndexProximal:      'LeftHandIndex1',
+  LeftIndexIntermediate:  'LeftHandIndex2',
+  LeftIndexDistal:        'LeftHandIndex3',
+  LeftMiddleProximal:     'LeftHandMiddle1',
+  LeftMiddleIntermediate: 'LeftHandMiddle2',
+  LeftMiddleDistal:       'LeftHandMiddle3',
+  LeftRingProximal:       'LeftHandRing1',
+  LeftRingIntermediate:   'LeftHandRing2',
+  LeftRingDistal:         'LeftHandRing3',
+  LeftLittleProximal:     'LeftHandPinky1',
+  LeftLittleIntermediate: 'LeftHandPinky2',
+  LeftLittleDistal:       'LeftHandPinky3',
+  RightThumbProximal:      'RightHandThumb1',
+  RightThumbIntermediate:  'RightHandThumb2',
+  RightThumbDistal:        'RightHandThumb3',
+  RightIndexProximal:      'RightHandIndex1',
+  RightIndexIntermediate:  'RightHandIndex2',
+  RightIndexDistal:        'RightHandIndex3',
+  RightMiddleProximal:     'RightHandMiddle1',
+  RightMiddleIntermediate: 'RightHandMiddle2',
+  RightMiddleDistal:       'RightHandMiddle3',
+  RightRingProximal:       'RightHandRing1',
+  RightRingIntermediate:   'RightHandRing2',
+  RightRingDistal:         'RightHandRing3',
+  RightLittleProximal:     'RightHandPinky1',
+  RightLittleIntermediate: 'RightHandPinky2',
+  RightLittleDistal:       'RightHandPinky3',
+};
+
+let avatar = null;
+const bones = {};         // resolved THREE.Bone refs keyed by Kalidokit-side name
+const restRotation = {};  // initial rotation per bone — we add deltas onto this
+
+function findBoneByName(root, name) {
+  let hit = null;
+  root.traverse((o) => {
+    if (hit) return;
+    if (o.isBone && o.name.endsWith(name)) hit = o; // RPM sometimes prefixes mixamorig:
+  });
+  return hit;
+}
+
+function bindBones(root) {
+  for (const [kkey, rpmName] of Object.entries(BONE_MAP)) {
+    const b = findBoneByName(root, rpmName);
+    if (b) {
+      bones[kkey] = b;
+      restRotation[kkey] = b.rotation.clone();
+    }
+  }
+}
+
+const loader = new GLTFLoader();
+function loadAvatar(url) {
+  setStatus('loading avatar…');
+  loader.load(url, (gltf) => {
+    if (avatar) scene.remove(avatar);
+    avatar = gltf.scene;
+    avatar.traverse((o) => { if (o.isMesh) { o.frustumCulled = false; o.castShadow = true; }});
+    scene.add(avatar);
+    Object.keys(bones).forEach(k => delete bones[k]);
+    bindBones(avatar);
+    setStatus(`avatar loaded · ${Object.keys(bones).length} bones bound`);
+  }, undefined, (err) => {
+    console.error(err);
+    setStatus('avatar load failed — check the URL / CORS');
+  });
+}
+document.getElementById('loadBtn').addEventListener('click', () => {
+  loadAvatar(document.getElementById('avatarUrl').value.trim());
+});
+loadAvatar(document.getElementById('avatarUrl').value.trim());
+
+// ---- Bone driving helpers ----
+const _q = new THREE.Quaternion();
+const _e = new THREE.Euler();
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function rigRotation(kkey, rot, dampener = 1, smoothing = 0.3) {
+  const bone = bones[kkey];
+  if (!bone || !rot) return;
+  const rest = restRotation[kkey];
+  const targetX = rest.x + (rot.x ?? 0) * dampener;
+  const targetY = rest.y + (rot.y ?? 0) * dampener;
+  const targetZ = rest.z + (rot.z ?? 0) * dampener;
+  bone.rotation.x = lerp(bone.rotation.x, targetX, smoothing);
+  bone.rotation.y = lerp(bone.rotation.y, targetY, smoothing);
+  bone.rotation.z = lerp(bone.rotation.z, targetZ, smoothing);
+}
+
+function rigPosition(kkey, pos, dampener = 1, smoothing = 0.3) {
+  const bone = bones[kkey];
+  if (!bone || !pos) return;
+  bone.position.x = lerp(bone.position.x, pos.x * dampener, smoothing);
+  bone.position.y = lerp(bone.position.y, pos.y * dampener, smoothing);
+  bone.position.z = lerp(bone.position.z, pos.z * dampener, smoothing);
+}
+
+// ---- MediaPipe Holistic → Kalidokit → bones ----
+const K = window.Kalidokit;
+if (!K) setStatus('Kalidokit failed to load (CDN blocked?)');
+
+function animate(results) {
+  if (!avatar || !K) return;
+
+  const faceLm   = results.faceLandmarks;
+  const pose3D   = results.ea || results.poseWorldLandmarks; // older builds use .ea
+  const pose2D   = results.poseLandmarks;
+  const leftHand = results.leftHandLandmarks;
+  const rightHand= results.rightHandLandmarks;
+
+  // Face → head + (basic) expression
+  if (faceLm) {
+    const riggedFace = K.Face.solve(faceLm, { runtime: 'mediapipe', video: video });
+    if (riggedFace) {
+      rigRotation('Neck', riggedFace.head, 0.7, 0.5);
+      rigRotation('Head', riggedFace.head, 0.7, 0.5);
+    }
+  }
+
+  // Pose → arms + torso
+  if (pose3D && pose2D) {
+    const riggedPose = K.Pose.solve(pose3D, pose2D, { runtime: 'mediapipe', video: video });
+    if (riggedPose) {
+      rigRotation('Hips', riggedPose.Hips.rotation, 0.7);
+      rigPosition('Hips', {
+        x: -riggedPose.Hips.position.x,
+        y:  riggedPose.Hips.position.y + 1,
+        z: -riggedPose.Hips.position.z
+      }, 1, 0.07);
+      rigRotation('Spine', riggedPose.Spine, 0.45, 0.3);
+      rigRotation('LeftUpperArm',  riggedPose.LeftUpperArm,  1, 0.3);
+      rigRotation('LeftLowerArm',  riggedPose.LeftLowerArm,  1, 0.3);
+      rigRotation('RightUpperArm', riggedPose.RightUpperArm, 1, 0.3);
+      rigRotation('RightLowerArm', riggedPose.RightLowerArm, 1, 0.3);
+    }
+  }
+
+  // Hands → wrists + finger joints (critical for signing)
+  if (leftHand) {
+    const riggedLeft = K.Hand.solve(leftHand, 'Left');
+    if (riggedLeft) {
+      for (const [k, v] of Object.entries(riggedLeft)) {
+        // Kalidokit names like LeftWrist, LeftIndexProximal, …
+        rigRotation(k === 'LeftWrist' ? 'LeftHand' : k, v, 1, 0.4);
+      }
+    }
+  }
+  if (rightHand) {
+    const riggedRight = K.Hand.solve(rightHand, 'Right');
+    if (riggedRight) {
+      for (const [k, v] of Object.entries(riggedRight)) {
+        rigRotation(k === 'RightWrist' ? 'RightHand' : k, v, 1, 0.4);
+      }
+    }
+  }
+}
+
+// ---- MediaPipe pipeline ----
+const video = document.getElementById('cam');
+const holistic = new window.Holistic({
+  locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/${f}`,
+});
+holistic.setOptions({
+  modelComplexity: 1,
+  smoothLandmarks: true,
+  refineFaceLandmarks: true,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6,
+});
+holistic.onResults(animate);
+
+const mpCamera = new window.Camera(video, {
+  onFrame: async () => { await holistic.send({ image: video }); },
+  width: 640, height: 480,
+});
+
+setStatus('requesting webcam…');
+mpCamera.start()
+  .then(() => setStatus('tracking · move in front of the camera'))
+  .catch((e) => { console.error(e); setStatus('webcam denied / unavailable'); });
+
+// ---- Render loop ----
+(function loop() {
+  requestAnimationFrame(loop);
+  controls.update();
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>
